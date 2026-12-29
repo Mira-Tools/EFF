@@ -1231,6 +1231,7 @@ void IniRenderRulesChecks(){
   physicsPack.root=std::filesystem::temp_directory_path()/"eff-panel-fixture"/physicsPack.id;
   auto model=Make("IniRenderTarget");
   std::string error;
+  model.parts["PartOutfit"].mesh="MeshOutfit";
   model.parts["PartOutfit"].visible=EiemExpressionParser("$switch == 1",error).Parse();
   const std::string source=R"ini([Mod]
 controls=ini
@@ -1257,22 +1258,43 @@ do=
   model.defaults["$speed"]=1;
   ShapeAnimation clip;clip.id="Entry";clip.duration=1;clip.speedVariable="$speed";
   model.shapeAnimations.emplace(clip.id,clip);
+  ShapeAnimation keyedClip;keyedClip.id="PoseKey";keyedClip.duration=1;keyedClip.speedVariable="$speed";
+  keyedClip.key={VK_F8,0};
+  model.shapeAnimations.emplace(keyedClip.id,keyedClip);
   auto program=EiemControlProgram::Declare(sections,model.defaults,model.persistent);
-  EiemControlProgram::Compile(*program,sections,model.defaults,{"Entry"});
+  EiemControlProgram::Compile(*program,sections,model.defaults,{"Entry","PoseKey"});
   model.program=std::move(program);
   auto offscreen=Make("OffscreenRuleTarget");
   offscreen.parts=model.parts;
+  offscreen.defaults["$speed"]=1;
+  offscreen.shapeAnimations.emplace(keyedClip.id,keyedClip);
   auto globalShortcut=Make("GlobalShortcut");
   globalShortcut.targetIndex.clear();
+  globalShortcut.defaults["$speed"]=1;
+  globalShortcut.shapeAnimations.emplace(keyedClip.id,keyedClip);
+  auto anchorOnly=Make("AnchorOnlyMod");
+  anchorOnly.parts["PartAnchor"].gameSkeleton="GameSkel";
+  anchorOnly.defaults["$speed"]=1;
+  anchorOnly.shapeAnimations.emplace(keyedClip.id,keyedClip);
   panel.modsHidden=false;panel.open=false;physical=0;
-  Install({model,offscreen,globalShortcut,functions,physicsPack});
+  Install({model,offscreen,globalShortcut,anchorOnly,functions,physicsPack});
   shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
   physical=VK_NUMPAD1;Frame(true,0);
-  Require(variables.at(offscreen.id).at("$switch")==0&&variables.at(globalShortcut.id).at("$switch")==1,
-          "a shared shortcut changed an offscreen outfit or suppressed a standalone shortcut");
+  Require(variables.at(offscreen.id).at("$switch")==0&&
+          variables.at(globalShortcut.id).at("$switch")==1&&
+          variables.at(anchorOnly.id).at("$switch")==1,
+          "a shared shortcut changed an offscreen outfit or suppressed a standalone/anchor-only shortcut");
   shortcutModelRendered=[](const std::string&){return true;};
   Frame(true,0);
   Require(variables.at(offscreen.id).at("$switch")==0,"a model entering view replayed an already-held cycle key");
+  // Animation hotkeys must also obey on-screen visibility for appearance Mods while allowing standalone & anchor-only Mods.
+  shortcutModelRendered=[](const std::string& id){return id=="IniRenderTarget";};
+  physical=VK_F8;Frame(true,0);
+  Require(animations.at(model.id).clips.at("PoseKey").playing &&
+          !animations.at(offscreen.id).clips.at("PoseKey").playing &&
+          animations.at(globalShortcut.id).clips.at("PoseKey").playing &&
+          animations.at(anchorOnly.id).clips.at("PoseKey").playing,
+          "an animation hotkey fired on an offscreen outfit or blocked a standalone/anchor-only mod");
   shortcutModelRendered=nullptr;
   const auto& transition=partTransitions.at({model.id,"PartOutfit"});
   Require(transition.visible&&transition.profiles->size()==4,"first native key did not use the global dissolve");
@@ -1625,18 +1647,23 @@ void GraphicsRecoveryChecks(){
     Require(firstPaints==1,"first-paint diagnostics did not match the panel's visible transition");
   }
   EiemControlPanel::Store store;store.gameWindow=owner;store.Publish(panel.Read());store.open=true;
-  std::atomic_bool failReadback{true},repainted{false};
+  std::atomic_bool failReadback{true},repainted{false},firstDriverWasWarp{false},sawInitialReady{false};
   store.diagnostic=[&](const std::string& message){
+    if(!sawInitialReady&&message.rfind("stage=ready backend=gdi driver=",0)==0){
+      sawInitialReady=true;
+      firstDriverWasWarp=(message=="stage=ready backend=gdi driver=warp");
+    }
     if(message=="stage=first-paint-returned")repainted=true;
   };
   store.graphicsFailure=[&](const char* stage){return std::string(stage)=="frame-readback"&&failReadback.exchange(false)?DXGI_ERROR_DEVICE_REMOVED:S_OK;};
   std::thread worker([&]{EiemControlPanel::Window::Run(&store);});
   auto until=GetTickCount64()+15000;
   while(GetTickCount64()<until&&!repainted){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}Sleep(10);}
-  bool recovered=repainted&&!failReadback&&!store.failed&&store.window&&store.open;
+  bool recovered=repainted&&!failReadback&&!store.failed&&store.window&&store.open&&firstDriverWasWarp;
   store.stopping=true;worker.join();DestroyWindow(owner);
+  Require(firstDriverWasWarp,"Window::Run must default to WARP for cross-GPU/AMD/Vulkan/overlay compatibility");
   Require(recovered,"device loss did not recreate the panel through compatible presentation");
-  std::cout<<"PASS Ins opens without a DXGI swap chain, WARP failure selects offscreen hardware, readback device loss recreates the open panel\n";
+  std::cout<<"PASS Ins opens without a DXGI swap chain, Window::Run defaults to WARP, WARP failure selects offscreen hardware, readback device loss recreates the open panel\n";
 }
 const unsigned char guiTestPng[]={
   0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0,0,0,0x0d,0x49,0x48,0x44,0x52,

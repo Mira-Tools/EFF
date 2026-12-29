@@ -304,6 +304,7 @@ using RequestSwitchMaterial = SwitchMaterialLease (*)(const MaterialSwitchOwner&
 using IsSwitchMaterialWarmFn = bool (*)(const MaterialSwitchOwner&, const std::string&,
                                         const std::string&, bool, bool) noexcept;
 struct ModelVisibility {
+  Ref root;
   std::vector<Ref> renderers;
   int sampledFrame = -2;
   bool visible = false;
@@ -522,6 +523,7 @@ void Frame(double elapsed, int frame, bool focused);
 
 namespace RuntimePerf {
 bool IsSampling() noexcept;
+bool IsAbTestRunning() noexcept;
 void ResetIfActive() noexcept;
 void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
 void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
@@ -531,6 +533,7 @@ void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, doubl
                       double headerReadMs = 0.0, double materialBuildMs = 0.0,
                       double texturePrepMs = 0.0) noexcept;
 void HandleCommand(EiemControlPanel::Action action) noexcept;
+void PollSystemMemoryOffMainThread(bool force = false) noexcept;
 }  // namespace RuntimePerf
 
 }  // namespace Entry

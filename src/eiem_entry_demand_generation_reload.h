@@ -480,7 +480,7 @@ void Prepare(bool toggle,bool readConfig,int visibility,uint64_t ticket) {
         DemandLoadingProbe::RefreshGenerationDelta(*selected,previous.get());
         candidate->generation=std::move(selected);
       }else{
-        auto built=DemandLoadingProbe::BuildInstalledGeneration({},candidate->config.modTextureMaxSize,choices,candidate->config.legacyLuaPanels);
+        auto built=DemandLoadingProbe::BuildInstalledGeneration({},candidate->config.modTextureMaxSize,choices,candidate->config.legacyLuaPanels,candidate->config.allowModJunctions);
         if(requested&&requested->allCharacters&&built&&built->packages){
           auto adjusted=std::make_shared<DemandLoadingProbe::InstalledGeneration>(*built);
           applyAllCharacters(*adjusted->packages,choices);

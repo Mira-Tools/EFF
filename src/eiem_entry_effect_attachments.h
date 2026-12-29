@@ -142,7 +142,8 @@ void PrepareDiskReload(bool force=true){try{
  auto graph=std::atomic_load(&published);if(graph)for(const auto& p:*graph)attached[p.id]=p.effects;
 #else
  StandaloneEffects::PublishReadLock publication(effDirectory/"Mods");
- auto own=std::make_shared<const std::vector<Package>>(StandaloneEffects::ReadAll(gameDirectory,effDirectory/"Mods"));std::map<std::string,std::map<std::string,EffectAttachment>> attached;auto config=settings.Get();
+ auto config=settings.Get();
+ auto own=std::make_shared<const std::vector<Package>>(StandaloneEffects::ReadAll(gameDirectory,effDirectory/"Mods",config.allowModJunctions));std::map<std::string,std::map<std::string,EffectAttachment>> attached;
  for(const auto& p:*own)for(const auto& key:p.bindings)Require(!EiemShortcutOverlapsGlobal(key.key,config.reload)&&!EiemShortcutOverlapsGlobal(key.key,config.gui),"effect Mod key overlaps global shortcut");
  auto graph=std::atomic_load(&published);if(graph)for(const auto& p:*graph)attached[p.id]=StandaloneEffects::ReadAttached(p);
 #endif
@@ -313,8 +314,11 @@ void ModelReadyDetails(void* root,bool audit){
     auto chain=rendererHierarchy->Chain(transform);
     // Generated Parts are direct children of the original Renderer owner.
     // The tag must agree with the already matched Part before using its parent.
-    if(part&&chain.size()>1&&RendererPartMarker(rendererHierarchy->Name(transform))==part->marker)
-     chain.erase(chain.begin());
+    if(part&&chain.size()>1){
+     const auto marker=RendererPartMarker(rendererHierarchy->Name(transform));
+     if(marker==part->marker||RuntimeControls::FindPartSpec(marker)==part)
+      chain.erase(chain.begin());
+    }
     return rendererHierarchy->Relative(chain,rendererHierarchy->root.Get());
    };
   // A postmodel and a gameplay/display prefab can share the same source Mesh.

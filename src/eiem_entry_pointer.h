@@ -24,6 +24,14 @@ struct FiredEvent {
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
 };
+struct ScreenViewportCamera {
+  void* camera = nullptr;
+  int width = 0;
+  int height = 0;
+  std::array<float, 3> camPos{0.f, 0.f, 0.f};
+  bool hasCamPos = false;
+  bool isUiCamera = false;
+};
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 #endif
 
@@ -115,6 +123,8 @@ struct ActiveGrab {
   bool usesVirtualCursor = false;
   double virtualScreenX = 0.0;
   double virtualScreenY = 0.0;
+  double accumRawDragPx = 0.0;
+  bool loggedFirstDrag = false;
   float hitT = 0.5f;
 
   void Clear() noexcept {
@@ -132,6 +142,8 @@ struct ActiveGrab {
     usesVirtualCursor = false;
     virtualScreenX = 0.0;
     virtualScreenY = 0.0;
+    accumRawDragPx = 0.0;
+    loggedFirstDrag = false;
     hitT = 0.5f;
   }
 };
@@ -172,6 +184,9 @@ struct RuntimeState {
   uint64_t allCamerasMissOwnerRev = ~uint64_t(0);
   uint64_t allCamerasMissSceneRev = ~uint64_t(0);
   size_t allCamerasMissUiCount = 0;
+  uint64_t allCamerasMissUiSig = 0;
+  void* allCamerasMissMainCam = nullptr;
+  bool prevSoftwareCursor = false;
   uint64_t revision = 0;
   uint64_t mouseRevision = 0;
   uint64_t interactRevision = 0;
@@ -208,6 +223,32 @@ struct RuntimeState {
   std::string hoveredHandleName;
   ActiveGrab grab;
 } state;
+
+inline int QueryUnityCursorLockState() noexcept {
+  static bool resolved = false;
+  static int (*getLockStateIcall)() = nullptr;
+  if (!resolved) {
+    resolved = true;
+    getLockStateIcall = UnityApi::ResolveIcall<int (*)()>(
+        "UnityEngine.Cursor::get_lockState()",
+        "UnityEngine.Cursor::get_lockState");
+  }
+  if (!getLockStateIcall) return -1;
+  try { return getLockStateIcall(); } catch (...) { return -1; }
+}
+
+inline int QueryUnityCursorVisible() noexcept {
+  static bool resolved = false;
+  static unsigned char (*getVisibleIcall)() = nullptr;
+  if (!resolved) {
+    resolved = true;
+    getVisibleIcall = UnityApi::ResolveIcall<unsigned char (*)()>(
+        "UnityEngine.Cursor::get_visible()",
+        "UnityEngine.Cursor::get_visible");
+  }
+  if (!getVisibleIcall) return -1;
+  try { return getVisibleIcall() != 0 ? 1 : 0; } catch (...) { return -1; }
+}
 
 inline bool PollVkDown(uint32_t vk, bool swappedMouse) noexcept {
   if (vk == 0u || vk >= 256u) return false;
@@ -509,7 +550,8 @@ inline bool CameraRendersToScreen(void* cam) noexcept {
   }
 }
 
-inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCamIsUi) noexcept {
+inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCamIsUi,
+                                 bool allowMissCache = true) noexcept {
   outCamIsUi = false;
   void* mainCam = nullptr;
   if (RuntimeStageGizmo::api.getMainCamera) {
@@ -517,15 +559,21 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
   }
   if (!Alive(mainCam) || !IsBehaviourActiveAndEnabled(mainCam) || !CameraRendersToScreen(mainCam)) mainCam = nullptr;
 
+  uint64_t uiSig = uint64_t(uiRoots.size()) * 0x9E3779B97F4A7C15ULL;
+  for (void* r : uiRoots) uiSig ^= (reinterpret_cast<uintptr_t>(r) * 0xBF58476D1CE4E5B9ULL);
+
   if (uiRoots.empty()) {
     if (mainCam || !RuntimeStageGizmo::api.getAllCameras) return mainCam;
     const int curFrame = RuntimeShapes::lastFrame;
     const uint64_t curOwnerRev = FullResourceReload::ownerRevision;
     const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
     const bool missValid =
+        allowMissCache &&
         state.allCamerasMissOwnerRev == curOwnerRev &&
         state.allCamerasMissSceneRev == curSceneRev &&
         state.allCamerasMissUiCount == 0 &&
+        state.allCamerasMissUiSig == 0 &&
+        state.allCamerasMissMainCam == nullptr &&
         curFrame >= state.allCamerasMissFrame &&
         (curFrame - state.allCamerasMissFrame) < 30;
     if (!missValid) {
@@ -539,6 +587,8 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
       state.allCamerasMissOwnerRev = curOwnerRev;
       state.allCamerasMissSceneRev = curSceneRev;
       state.allCamerasMissUiCount = 0;
+      state.allCamerasMissUiSig = 0;
+      state.allCamerasMissMainCam = nullptr;
     }
     return nullptr;
   }
@@ -553,17 +603,20 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
         if (w > 0 && h > 0) { pw = w; ph = h; }
       }
     } catch (...) {}
+    auto ptInView = [&](const std::array<float, 3>& pt) noexcept -> bool {
+      std::array<float, 3> sp{};
+      return RuntimeStageGizmo::TryWorldToScreen(cam, pt, sp) &&
+             sp[2] > 0.05f && sp[2] < 30.f &&
+             sp[0] >= -float(pw) * 0.25f && sp[0] <= float(pw) * 1.25f &&
+             sp[1] >= -float(ph) * 0.25f && sp[1] <= float(ph) * 1.25f;
+    };
     for (void* root : uiRoots) {
       if (!Alive(root) || !UnityApi::ActiveInHierarchy(root)) continue;
       void* tr = GetGoTransform(root);
       Vec3 wp{};
       if (!ReadWorldPos(tr, wp)) continue;
-      // Probe torso height (+1.0m) in case root is at feet near bottom edge of preview frustum.
-      std::array<float, 3> sp{};
-      if (RuntimeStageGizmo::TryWorldToScreen(cam, {wp[0], wp[1] + 1.0f, wp[2]}, sp) &&
-          sp[2] > 0.05f && sp[2] < 30.f &&
-          sp[0] >= -float(pw) * 0.25f && sp[0] <= float(pw) * 1.25f &&
-          sp[1] >= -float(ph) * 0.25f && sp[1] <= float(ph) * 1.25f) {
+      // Probe torso height (+1.0m) for characters AND root origin for close-up weapons/items/small UI previews.
+      if (ptInView({wp[0], wp[1] + 1.0f, wp[2]}) || ptInView({wp[0], wp[1], wp[2]})) {
         return true;
       }
     }
@@ -589,9 +642,12 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
     const uint64_t curSceneRev = RuntimeStage::SceneTransitionRevision();
     const size_t curUiCount = FullResourceReload::liveUIModels.size();
     const bool missValid =
+        allowMissCache &&
         state.allCamerasMissOwnerRev == curOwnerRev &&
         state.allCamerasMissSceneRev == curSceneRev &&
         state.allCamerasMissUiCount == curUiCount &&
+        state.allCamerasMissUiSig == uiSig &&
+        state.allCamerasMissMainCam == mainCam &&
         curFrame >= state.allCamerasMissFrame &&
         (curFrame - state.allCamerasMissFrame) < 30;
     if (!missValid) {
@@ -611,6 +667,8 @@ inline void* ResolveActiveCamera(const std::vector<void*>& uiRoots, bool& outCam
       state.allCamerasMissOwnerRev = curOwnerRev;
       state.allCamerasMissSceneRev = curSceneRev;
       state.allCamerasMissUiCount = curUiCount;
+      state.allCamerasMissUiSig = uiSig;
+      state.allCamerasMissMainCam = mainCam;
     }
   }
   // No enabled camera actually frames the pooled UI model: we are in Open World, NOT UI Preview!
@@ -853,7 +911,8 @@ inline void SyncRootsIfNeeded() noexcept {
       existing.syncStamp = stamp;
       if (isUI) existing.isUI = true;
       if (!isNpcSource) existing.isNpc = false;
-      if (existing.character.empty() && !lowerChar.empty()) {
+      if (!lowerChar.empty() &&
+          (existing.character.empty() || !SameCharacterCode(existing.character, lowerChar))) {
         existing.character = lowerChar;
         existing.bonesResolved = false;
         existing.potentialDirty = true;
@@ -988,6 +1047,7 @@ inline void SyncRootsIfNeeded() noexcept {
       }
     }
     if (!rc.hasAnyPotentialHandle) continue;
+    if (boundChanged && rc.boundHandles.empty()) rc.bonesResolved = false;
     if (rc.isUI) state.activeUiRoots.push_back(&rc);
     else state.activeWorldRoots.push_back(&rc);
   }
@@ -1150,7 +1210,8 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       state.hoveredHandleId.clear();
       state.hoveredPackageId.clear();
     }
-    if (hadCapture) {
+    {
+      (void)hadCapture;
       HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
       RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
     }
@@ -1161,6 +1222,10 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     if (sceneChanged) {
       for (auto& [k, s] : state.states) s.Reset();
       state.cachedUiCamera = {};
+      state.allCamerasMissFrame = -1000;
+      state.allCamerasMissUiSig = 0;
+      state.allCamerasMissMainCam = nullptr;
+      state.prevSoftwareCursor = false;
       state.rootCache.clear();
       state.activeWorldRoots.clear();
       state.activeUiRoots.clear();
@@ -1186,8 +1251,13 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
 
   POINT screenPt{};
   bool gotCursor = false;
+  bool win32CursorVisible = false;
+  int unityLockState = -1;
+  int unityCursorVisible = -1;
   bool overViewport = false;
   bool crosshairActive = false;
+  bool cursorLocked = false;
+  bool useCenterRay = false;
   int cw = 0, ch = 0;
   POINT clientPt{0, 0};
   if (focused) {
@@ -1195,8 +1265,10 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     CURSORINFO ci{};
     ci.cbSize = sizeof(CURSORINFO);
     if (GetCursorInfo(&ci)) {
-      cur.cursorVisible = (ci.flags & CURSOR_SHOWING) != 0;
+      win32CursorVisible = (ci.flags & CURSOR_SHOWING) != 0;
     }
+    unityLockState = QueryUnityCursorLockState();
+    unityCursorVisible = QueryUnityCursorVisible();
     if (gameHwnd && IsWindow(gameHwnd)) {
       RECT cr{};
       if (GetClientRect(gameHwnd, &cr)) {
@@ -1218,7 +1290,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             if (GetWindowRect(panelHwnd, &pr) && PtInRect(&pr, screenPt)) blockedByOverlay = true;
           }
         }
-        crosshairActive = !cur.cursorVisible && !panelForegroundOrCaptured;
+        bool cursorInClientRect = false;
         if (gotCursor) {
           clientPt = screenPt;
           if (ScreenToClient(gameHwnd, &clientPt)) {
@@ -1226,40 +1298,54 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             cur.y = double(clientPt.y);
             cur.u = std::clamp(cur.x / double(cw), 0.0, 1.0);
             cur.v = std::clamp(cur.y / double(ch), 0.0, 1.0);
-            // Skip Win32 WindowFromPoint kernel hit-test when cursor is hidden (crosshair mode).
-            if (cur.cursorVisible && !blockedByOverlay &&
-                clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch) {
-              HWND hitWin = WindowFromPoint(screenPt);
-              if (hitWin) {
-                HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
-                HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
-                if (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd)) {
-                  overViewport = true;
-                }
-              } else {
-                overViewport = true;
-              }
+            cursorInClientRect = clientPt.x >= 0 && clientPt.y >= 0 && clientPt.x < cw && clientPt.y < ch;
+            if (state.hasPrevMouse && prevMouse.focused) {
+              cur.dx = cur.x - prevMouse.x;
+              cur.dy = cur.y - prevMouse.y;
             }
+          } else {
+            gotCursor = false;
           }
         }
-        if (!cur.cursorVisible && crosshairActive) {
-          overViewport = true;
-          if (!gotCursor) {
-            cur.x = double(cw) * 0.5;
-            cur.y = double(ch) * 0.5;
-            cur.u = 0.5;
-            cur.v = 0.5;
+        bool windowHitGame = false;
+        const bool fastLocked = (unityLockState >= 0) ? (unityLockState == 1) : !win32CursorVisible;
+        if (!fastLocked && cursorInClientRect && !blockedByOverlay) {
+          HWND hitWin = WindowFromPoint(screenPt);
+          if (hitWin) {
+            HWND hitRoot = GetAncestor(hitWin, GA_ROOT);
+            HWND gizmoHwnd = RuntimeStageGizmo::overlay.hwnd;
+            windowHitGame = (hitRoot == gameHwnd || (gizmoHwnd && hitRoot == gizmoHwnd));
+          } else {
+            windowHitGame = true;
           }
+        }
+        const bool inUiPreviewForCursor =
+            !fastLocked && !win32CursorVisible &&
+            !RuntimeControls::panel.modsHidden && !RuntimeControls::panel.stopping &&
+            !FullResourceReload::liveUIModels.empty() && RuntimeStage::HasActiveUIModel();
+        const auto cursorClass = EiemPointerInteract::ClassifyPointerCursor(
+            win32CursorVisible, unityLockState, unityCursorVisible,
+            gotCursor, cursorInClientRect, windowHitGame,
+            panelForegroundOrCaptured, inUiPreviewForCursor,
+            cur.x, cur.y, cur.dx, cur.dy, cw, ch, state.prevSoftwareCursor);
+        cursorLocked = cursorClass.cursorLocked;
+        cur.cursorVisible = cursorClass.cursorVisible;
+        state.prevSoftwareCursor = !cursorLocked && !win32CursorVisible && cur.cursorVisible;
+        overViewport = cursorClass.overViewport;
+        crosshairActive = cursorClass.crosshairActive;
+        useCenterRay = cursorClass.useCenterRay;
+        if (useCenterRay && !gotCursor) {
+          cur.x = double(cw) * 0.5;
+          cur.y = double(ch) * 0.5;
+          cur.u = 0.5;
+          cur.v = 0.5;
         }
       }
     }
+  } else {
+    state.prevSoftwareCursor = false;
   }
   cur.overViewport = overViewport;
-
-  if (state.hasPrevMouse && prevMouse.focused && gotCursor && cw > 0 && ch > 0) {
-    cur.dx = cur.x - prevMouse.x;
-    cur.dy = cur.y - prevMouse.y;
-  }
 
   state.curVkDown.fill(false);
   if (focused) {
@@ -1324,6 +1410,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
     for (size_t hi = 0; hi < state.handles.size(); ++hi) {
       const auto& def = *state.handles[hi].def;
       if (!def.AllowsCursorState(cur.cursorVisible)) continue;
+      if (!fastInUi && !cur.cursorVisible && !def.AllowsOpenWorldCrosshairTrigger()) continue;
       if (inLiveStory) {
         if ((def.allowScenes & EiemPointerInteract::kSceneStory) == 0u) continue;
       } else if (!fastInUi) {
@@ -1400,23 +1487,37 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
         }
       } catch (...) {}
 
-      float rayScreenX = cur.cursorVisible ? float(clientPt.x) : (float(cw) * 0.5f);
-      float rayScreenY = cur.cursorVisible ? float(clientPt.y) : (float(ch) * 0.5f);
-      if (state.grab.active && state.grab.usesVirtualCursor) {
+      float rayScreenX = useCenterRay ? (float(cw) * 0.5f) : float(clientPt.x);
+      float rayScreenY = useCenterRay ? (float(ch) * 0.5f) : float(clientPt.y);
+      if (state.grab.active) {
         int rawDx = 0, rawDy = 0;
         RuntimeStageGizmo::GameInputInterceptor::Instance().DrainRawMouseDelta(rawDx, rawDy);
         const float sens = state.grab.def ? state.grab.def->dragSensitivity : 1.0f;
-        if (rawDx != 0 || rawDy != 0) {
-          state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + double(rawDx) * double(sens), 0.0, double(cw));
-          state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + double(rawDy) * double(sens), 0.0, double(ch));
-          dragRawStep = std::hypot(double(rawDx), double(rawDy));
-        } else if (cur.cursorVisible && (std::abs(cur.dx) > 1e-6 || std::abs(cur.dy) > 1e-6)) {
-          state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + cur.dx * double(sens), 0.0, double(cw));
-          state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + cur.dy * double(sens), 0.0, double(ch));
-          dragRawStep = std::hypot(cur.dx, cur.dy);
+        // Safety net: if a game manually re-centers an unlocked hidden cursor via SetCursorPos
+        // during drag (real cursor stays pinned near grabScreen while RawInput moves), auto-promote
+        // to virtual cursor so drag still tracks smoothly.
+        if (!state.grab.usesVirtualCursor && !win32CursorVisible && (rawDx != 0 || rawDy != 0)) {
+          state.grab.accumRawDragPx += std::hypot(double(rawDx), double(rawDy));
+          if (state.grab.accumRawDragPx >= 4.0 &&
+              std::hypot(cur.x - state.grab.grabScreenX, cur.y - state.grab.grabScreenY) <= 2.5) {
+            state.grab.usesVirtualCursor = true;
+            state.grab.virtualScreenX = state.grab.grabScreenX;
+            state.grab.virtualScreenY = state.grab.grabScreenY;
+          }
         }
-        rayScreenX = float(state.grab.virtualScreenX);
-        rayScreenY = float(state.grab.virtualScreenY);
+        if (state.grab.usesVirtualCursor) {
+          if (rawDx != 0 || rawDy != 0) {
+            state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + double(rawDx) * double(sens), 0.0, double(cw));
+            state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + double(rawDy) * double(sens), 0.0, double(ch));
+            dragRawStep = std::hypot(double(rawDx), double(rawDy));
+          } else if (std::abs(cur.dx) > 1e-6 || std::abs(cur.dy) > 1e-6) {
+            state.grab.virtualScreenX = std::clamp(state.grab.virtualScreenX + cur.dx * double(sens), 0.0, double(cw));
+            state.grab.virtualScreenY = std::clamp(state.grab.virtualScreenY + cur.dy * double(sens), 0.0, double(ch));
+            dragRawStep = std::hypot(cur.dx, cur.dy);
+          }
+          rayScreenX = float(state.grab.virtualScreenX);
+          rayScreenY = float(state.grab.virtualScreenY);
+        }
       }
 
       const float ux = (rayScreenX / float(cw)) * float(camW);
@@ -1458,6 +1559,11 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       it->second.dragging = false;
       it->second.raw = {0.f, 0.f, 0.f};
       it->second.worldRawOffset = {0.f, 0.f, 0.f};
+      if (Entry::settings.DetailedDiagnostics()) {
+        Log("[POINTER-INTERACT] event=release handle=%s pkg=%s useVirt=%d stroke=%.3f",
+            state.grab.handleName.c_str(), state.grab.packageId.c_str(),
+            int(state.grab.usesVirtualCursor), double(it->second.stroke));
+      }
       EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
                 state.grab.def ? state.grab.def->global : false, InteractEventKind::Release, it->second);
     }
@@ -1518,6 +1624,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       const bool stillValid = def && hEntry && hEntry->def == def && Alive(rootGo) && Alive(boneATr) &&
                               UnityApi::ActiveInHierarchy(rootGo) &&
                               def->AllowsScene(hasActiveUiModel, inLiveStory) &&
+                              (hasActiveUiModel || cur.cursorVisible || def->AllowsOpenWorldCrosshairTrigger()) &&
                               IsVkDown(def->triggerVk) &&
                               CheckHandleEnabled(*hEntry, cur, hasActiveUiModel, inLiveStory);
       if (!stillValid) {
@@ -1554,13 +1661,21 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
                                                state.grab.grabScreenX, state.grab.grabScreenY,
                                                def->maxDistance, scaleA);
             if (stepWorld > 5e-4f || dragRawStep > 0.5 || std::hypot(cur.dx, cur.dy) > 0.5) {
+              if (!state.grab.loggedFirstDrag && Entry::settings.DetailedDiagnostics() &&
+                  (LengthSq(worldRaw) > 1e-6f || LengthSq(st.raw) > 1e-6f)) {
+                state.grab.loggedFirstDrag = true;
+                Log("[POINTER-INTERACT] event=drag_first handle=%s useVirt=%d raw=(%.3f,%.3f,%.3f) world=(%.3f,%.3f,%.3f)",
+                    state.grab.handleName.c_str(), int(state.grab.usesVirtualCursor),
+                    double(st.raw[0]), double(st.raw[1]), double(st.raw[2]),
+                    double(worldRaw[0]), double(worldRaw[1]), double(worldRaw[2]));
+              }
               EmitEvent(outEvents, state.grab.packageId, state.grab.handleId, state.grab.handleName,
                         def->global, InteractEventKind::Drag, st);
             }
             anyInteractChanged = true;
           }
         }
-        if (def->capture != CaptureMode::None) {
+        if (def->AllowsGameInputCapture(hasActiveUiModel, inLiveStory)) {
           addCaptureBit(def->triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
           draggingCaptureAny = true;
         }
@@ -1618,6 +1733,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           const auto& h = state.handles[hi];
           const auto& def = *h.def;
           if (!def.AllowsScene(hasActiveUiModel, inLiveStory)) continue;
+          if (!hasActiveUiModel && !cur.cursorVisible && !def.AllowsOpenWorldCrosshairTrigger()) continue;
           const bool allowAltReveal = !hasActiveUiModel || def.IsMouseTrigger();
           if (!def.MatchesModifiers(curMods, cur.cursorVisible, allowAltReveal)) continue;
           if (isBlockedByOverUi(def)) continue;
@@ -1690,7 +1806,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
               const auto& bh = root.boundHandles[bi];
               if (bh.handleIdx >= state.eligibleFlagScratch.size() || !state.eligibleFlagScratch[bh.handleIdx]) continue;
               void* boneATr = bh.boneATr.Get();
-              if (!Alive(boneATr)) {
+              if (!Alive(boneATr) || (bh.boneBTr.handle != 0 && !Alive(bh.boneBTr.Get()))) {
                 needRescanRoot = true;
                 continue;
               }
@@ -1749,8 +1865,9 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
         }
       }
 
+      const bool allowUiCapture = hasActiveUiModel && !inLiveStory;
       for (size_t vi = 0; vi < bestPerVkCount; ++vi) {
-        if (bestPerVkInline[vi].capture != CaptureMode::None) {
+        if (allowUiCapture && bestPerVkInline[vi].capture != CaptureMode::None) {
           addCaptureBit(bestPerVkInline[vi].vk, wantCaptureMask, wantVkBits, anyWantVk);
         }
       }
@@ -1781,6 +1898,11 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           state.hoveredPackageId = h.packageId;
           state.hoveredHandleId = def.id;
           state.hoveredHandleName = def.name;
+          if (Entry::settings.DetailedDiagnostics()) {
+            Log("[POINTER-INTERACT] event=hover_enter handle=%s pkg=%s lock=%d winVis=%d curVis=%d ui=%d",
+                def.name.c_str(), h.packageId.c_str(), unityLockState, int(win32CursorVisible),
+                int(cur.cursorVisible), int(hasActiveUiModel));
+          }
           EmitEvent(outEvents, h.packageId, def.id, def.name, def.global, InteractEventKind::HoverEnter, st);
           anyInteractChanged = true;
         } else if (!st.hovered) {
@@ -1800,9 +1922,9 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
             st.stroke = 0.f;
             st.activeScale = 1.f;
           }
-          const bool useVirt = !cur.cursorVisible;
-          const double startSx = useVirt ? (double(cw) * 0.5) : cur.x;
-          const double startSy = useVirt ? (double(ch) * 0.5) : cur.y;
+          const bool useVirt = cursorLocked;
+          const double startSx = useVirt ? (double(cw) * 0.5) : (gotCursor ? cur.x : double(cw) * 0.5);
+          const double startSy = useVirt ? (double(ch) * 0.5) : (gotCursor ? cur.y : double(ch) * 0.5);
           int flushDx = 0, flushDy = 0;
           RuntimeStageGizmo::GameInputInterceptor::Instance().DrainRawMouseDelta(flushDx, flushDy);
 
@@ -1828,6 +1950,8 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           state.grab.usesVirtualCursor = useVirt;
           state.grab.virtualScreenX = startSx;
           state.grab.virtualScreenY = startSy;
+          state.grab.accumRawDragPx = 0.0;
+          state.grab.loggedFirstDrag = false;
           state.grab.hitT = chosen.segT;
 
           st.dragging = true;
@@ -1837,8 +1961,13 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
           st.activeBoneA = bh.boneAKey;
           st.raw = {0.f, 0.f, 0.f};
           st.worldRawOffset = {0.f, 0.f, 0.f};
+          if (Entry::settings.DetailedDiagnostics()) {
+            Log("[POINTER-INTERACT] event=press handle=%s pkg=%s lock=%d winVis=%d curVis=%d useVirt=%d ui=%d",
+                def.name.c_str(), h.packageId.c_str(), unityLockState, int(win32CursorVisible),
+                int(cur.cursorVisible), int(useVirt), int(hasActiveUiModel));
+          }
           EmitEvent(outEvents, h.packageId, def.id, def.name, def.global, InteractEventKind::Press, st);
-          if (def.capture != CaptureMode::None) {
+          if (def.AllowsGameInputCapture(hasActiveUiModel, inLiveStory)) {
             addCaptureBit(def.triggerVk, dragCaptureMask, dragVkBits, anyDragVk);
             draggingCaptureAny = true;
           }
@@ -1852,7 +1981,7 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
 
   // ---- 4. 2nd-Order 3D Spring-Damper & Stroke Decay (runs even during release/hardBlocked!) ----
   bool anyNonSettled = false;
-  void* foundActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
+  void* foundSettlingRoot = nullptr;
   for (auto& [name, st] : state.states) {
     const HandleEntry* hEntry = nullptr;
     if (auto akIt = state.activeHandleKeys.find(name); akIt != state.activeHandleKeys.end()) {
@@ -1892,23 +2021,27 @@ void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& out
       state.activeHandleKeys.erase(name);
     } else {
       anyNonSettled = true;
-      if (!foundActiveRoot && st.activeRoot) foundActiveRoot = st.activeRoot;
+      if (!foundSettlingRoot && st.activeRoot) foundSettlingRoot = st.activeRoot;
     }
     anyInteractChanged = true;
   }
-  if (!foundActiveRoot) foundActiveRoot = state.hoveredRootKey;
+  void* foundActiveRoot = state.grab.active
+                              ? state.grab.rootKey
+                              : (state.hoveredRootKey ? state.hoveredRootKey : foundSettlingRoot);
   state.anyInteractActive = state.grab.active || !state.hoveredHandleName.empty() || anyNonSettled;
   state.activeInteractRoot = foundActiveRoot;
 
   // ---- 5. Subclass Input Capture Arbitration (only hooks WndProc while actually hovering/dragging!) ----
+  const bool observeRawDrag = !hardBlocked && state.grab.active &&
+                              (state.grab.usesVirtualCursor || !win32CursorVisible);
   const bool needHook = !hardBlocked &&
                         (wantCaptureMask != 0u || dragCaptureMask != 0u ||
-                         anyWantVk || anyDragVk || draggingCaptureAny);
+                         anyWantVk || anyDragVk || draggingCaptureAny || observeRawDrag);
   RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(
       gameHwnd, needHook, wantCaptureMask, dragCaptureMask,
       anyWantVk ? &wantVkBits : nullptr,
       anyDragVk ? &dragVkBits : nullptr,
-      draggingCaptureAny);
+      draggingCaptureAny, observeRawDrag);
 
   // ---- 6. Split Revision Bumps ONLY on actual state change ----
   const bool mouseChanged = !hadPrevMouse ||
@@ -1963,10 +2096,14 @@ void OwnerReleasing(void* rootGo) noexcept {
       state.hoveredPackageId.clear();
     }
     state.hoveredRootKey = nullptr;
+    if (!state.grab.active) {
+      HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
+      RuntimeStageGizmo::GameInputInterceptor::Instance().SetPointerCapture(gameHwnd, false, 0u, 0u);
+    }
     changed = true;
   }
   bool anyOtherNonSettled = false;
-  void* nextActiveRoot = state.grab.active ? state.grab.rootKey : nullptr;
+  void* nextSettlingRoot = nullptr;
   for (auto& [k, s] : state.states) {
     if (s.activeRoot == rootGo) {
       s.Reset();
@@ -1974,10 +2111,12 @@ void OwnerReleasing(void* rootGo) noexcept {
       changed = true;
     } else if (!s.IsSettled()) {
       anyOtherNonSettled = true;
-      if (!nextActiveRoot && s.activeRoot) nextActiveRoot = s.activeRoot;
+      if (!nextSettlingRoot && s.activeRoot) nextSettlingRoot = s.activeRoot;
     }
   }
-  if (!nextActiveRoot) nextActiveRoot = state.hoveredRootKey;
+  void* nextActiveRoot = state.grab.active
+                             ? state.grab.rootKey
+                             : (state.hoveredRootKey ? state.hoveredRootKey : nextSettlingRoot);
   if (state.activeInteractRoot == rootGo) state.activeInteractRoot = nextActiveRoot;
   state.cachedOwnerRev = ~uint64_t(0);
   if (changed) {
@@ -1997,6 +2136,10 @@ void ClearForHide() noexcept {
   state.hoveredPackageId.clear();
   for (auto& [k, s] : state.states) s.Reset();
   state.cachedUiCamera = {};
+  state.allCamerasMissFrame = -1000;
+  state.allCamerasMissUiSig = 0;
+  state.allCamerasMissMainCam = nullptr;
+  state.prevSoftwareCursor = false;
   state.handles.clear();
   state.watchedVks.clear();
   state.handleByName.clear();
@@ -2096,6 +2239,165 @@ bool GetCursorRay(std::array<float, 3>& outOrigin, std::array<float, 3>& outDir,
   outDir = state.mouse.rayDir;
   outCamPos = state.mouse.camPos;
   return true;
+}
+
+inline bool IsObjectInLiveUiModels(void* rootGo, void* fallbackRenderer) noexcept {
+  if (FullResourceReload::liveUIModels.empty()) return false;
+  if (Alive(rootGo) && FullResourceReload::liveUIModels.count(rootGo)) return true;
+  void* tr = Alive(rootGo) ? GetGoTransform(rootGo)
+                           : (Alive(fallbackRenderer) ? GetCompTransform(fallbackRenderer) : nullptr);
+  for (int depth = 0; depth < 24 && Alive(tr); ++depth) {
+    if (void* go = UnityApi::ComponentGo(tr); Alive(go) && FullResourceReload::liveUIModels.count(go)) {
+      return true;
+    }
+    void* parent = nullptr;
+    try {
+      if (UnityApi::trGetParentIcall) parent = UnityApi::trGetParentIcall(tr);
+      else if (UnityApi::trGetParent) parent = UnityApi::Call(UnityApi::trGetParent, tr);
+    } catch (...) {
+      parent = nullptr;
+    }
+    if (parent == tr) break;
+    tr = parent;
+  }
+  return false;
+}
+
+bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept {
+  out = {};
+  if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return false;
+  if (!RuntimeStageGizmo::api.worldToScreenPoint) return false;
+
+  std::vector<void*> uiRoots;
+  if (!FullResourceReload::liveUIModels.empty() && RuntimeStage::HasAnyActiveUIModel()) {
+    for (const auto& [k, ui] : FullResourceReload::liveUIModels) {
+      if (void* r = ui.root.Get(); Alive(r) && UnityApi::ActiveInHierarchy(r)) {
+        uiRoots.push_back(r);
+      }
+    }
+  }
+  bool camIsUi = false;
+  void* cam = ResolveActiveCamera(uiRoots, camIsUi, false);
+  if (!Alive(cam)) return false;
+
+  int camW = 0, camH = 0;
+  try {
+    if (RuntimeStageGizmo::api.getPixelWidth && RuntimeStageGizmo::api.getPixelHeight) {
+      camW = UnityApi::Scalar<int>(RuntimeStageGizmo::api.getPixelWidth, cam);
+      camH = UnityApi::Scalar<int>(RuntimeStageGizmo::api.getPixelHeight, cam);
+    }
+  } catch (...) {}
+  if (camW <= 0 || camH <= 0) {
+    HWND gameHwnd = RuntimeControls::panel.gameWindow.load(std::memory_order_relaxed);
+    if (gameHwnd && IsWindow(gameHwnd)) {
+      RECT cr{};
+      if (GetClientRect(gameHwnd, &cr)) {
+        camW = cr.right - cr.left;
+        camH = cr.bottom - cr.top;
+      }
+    }
+  }
+  if (camW <= 0 || camH <= 0) return false;
+
+  out.camera = cam;
+  out.width = camW;
+  out.height = camH;
+  out.isUiCamera = camIsUi;
+  if (void* camTr = GetCompTransform(cam)) {
+    out.hasCamPos = ReadWorldPos(camTr, out.camPos);
+  }
+  return true;
+}
+
+bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
+                            void* rootGo,
+                            void* const* renderers,
+                            size_t rendererCount,
+                            void* fallbackRenderer) noexcept {
+  if (!Alive(cam.camera) || cam.width <= 0 || cam.height <= 0) return true;
+  if (!UnityApi::managedAlive.load(std::memory_order_relaxed)) return false;
+
+  // 1. Strict UI Preview vs Open World domain isolation.
+  const bool isUiModel = IsObjectInLiveUiModels(rootGo, fallbackRenderer);
+  if (cam.isUiCamera != isUiModel) return false;
+
+  // 2. Model root (or fallback renderer GameObject) must be active in hierarchy.
+  if (Alive(rootGo)) {
+    if (!UnityApi::ActiveInHierarchy(rootGo)) return false;
+  } else if (Alive(fallbackRenderer)) {
+    if (void* go = UnityApi::ComponentGo(fallbackRenderer); Alive(go) && !UnityApi::ActiveInHierarchy(go)) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+
+  // 3. Gather a tight, valid world-space AABB for this character/model.
+  Vec3 rootPos{};
+  const bool hasRootPos = Alive(rootGo) && ReadWorldPos(GetGoTransform(rootGo), rootPos);
+  Vec3 aabbMin{(std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)(), (std::numeric_limits<float>::max)()};
+  Vec3 aabbMax{-(std::numeric_limits<float>::max)(), -(std::numeric_limits<float>::max)(), -(std::numeric_limits<float>::max)()};
+  bool hasBounds = false;
+
+  auto tryAccumBounds = [&](void* r, bool requireVisible) noexcept {
+    if (!Alive(r)) return;
+    if (UnityApi::ShadowMode(r) == 3) return;  // ShadowsOnly proxy
+    if (requireVisible && !UnityApi::IsVisible(r)) return;
+    if (void* rgo = UnityApi::ComponentGo(r); Alive(rgo) && !UnityApi::ActiveInHierarchy(rgo)) return;
+    std::array<float, 6> b{};
+    if (!UnityApi::GetRendererWorldBounds(r, b)) return;
+    const float ex = std::fabs(b[3]), ey = std::fabs(b[4]), ez = std::fabs(b[5]);
+    if (ex + ey + ez <= 1e-3f || ex > 50.f || ey > 50.f || ez > 50.f) return;
+    // Guard against Unity's stale origin-(0,0,0) bounds on disabled SkinnedMeshRenderers.
+    if (!requireVisible && hasRootPos) {
+      const Vec3 delta{b[0] - rootPos[0], b[1] - rootPos[1], b[2] - rootPos[2]};
+      if (LengthSq(delta) > 15.f * 15.f) return;
+    }
+    aabbMin[0] = (std::min)(aabbMin[0], b[0] - ex);
+    aabbMin[1] = (std::min)(aabbMin[1], b[1] - ey);
+    aabbMin[2] = (std::min)(aabbMin[2], b[2] - ez);
+    aabbMax[0] = (std::max)(aabbMax[0], b[0] + ex);
+    aabbMax[1] = (std::max)(aabbMax[1], b[1] + ey);
+    aabbMax[2] = (std::max)(aabbMax[2], b[2] + ez);
+    hasBounds = true;
+  };
+
+  if (renderers && rendererCount > 0) {
+    for (size_t i = 0; i < rendererCount; ++i) tryAccumBounds(renderers[i], true);
+    if (!hasBounds) {
+      for (size_t i = 0; i < rendererCount; ++i) tryAccumBounds(renderers[i], false);
+    }
+  } else if (Alive(fallbackRenderer)) {
+    tryAccumBounds(fallbackRenderer, true);
+    if (!hasBounds) tryAccumBounds(fallbackRenderer, false);
+  }
+
+  // Fallback when all meshes on the character are currently disabled/hidden:
+  // build a conservative human-sized world AABB from the live root/renderer Transform.
+  if (!hasBounds) {
+    if (hasRootPos) {
+      aabbMin = {rootPos[0] - 0.45f, rootPos[1] - 0.05f, rootPos[2] - 0.45f};
+      aabbMax = {rootPos[0] + 0.45f, rootPos[1] + 1.85f, rootPos[2] + 0.45f};
+      hasBounds = true;
+    } else if (Alive(fallbackRenderer)) {
+      Vec3 rPos{};
+      if (ReadWorldPos(GetCompTransform(fallbackRenderer), rPos)) {
+        aabbMin = {rPos[0] - 0.60f, rPos[1] - 1.00f, rPos[2] - 0.60f};
+        aabbMax = {rPos[0] + 0.60f, rPos[1] + 1.00f, rPos[2] + 0.60f};
+        hasBounds = true;
+      }
+    }
+  }
+  if (!hasBounds) return false;
+
+  // 4. Exact near-plane-clipped 3D AABB vs active screen viewport test.
+  const float maxDist = cam.isUiCamera ? 35.f : 180.f;
+  return EiemPointerInteract::IsWorldAabbOnScreen(
+      aabbMin, aabbMax, cam.width, cam.height, maxDist,
+      cam.hasCamPos ? &cam.camPos : nullptr,
+      [&](const Vec3& wp, Vec3& outSp) noexcept {
+        return RuntimeStageGizmo::TryWorldToScreen(cam.camera, wp, outSp);
+      });
 }
 
 }  // namespace RuntimePointer

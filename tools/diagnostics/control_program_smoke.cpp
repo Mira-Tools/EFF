@@ -1809,6 +1809,121 @@ do=target.shape.Fold = $fold * 1e37
              Reject(interactTriggerIni + "\n[InteractBadHitDist]\nscope=global\nbone=Bip001_Head\nmax_hit_distance=0.05\n");
              Reject(interactTriggerIni + "\n[InteractBadSens]\nscope=global\nbone=Bip001_Head\ndrag_sensitivity=9.0\n");
            }
+           // Regression tests for cursor classification (software cursor vs CursorLockMode.Locked)
+           // and exact near-plane-clipped AABB screen-visibility math.
+           {
+             using EiemPointerInteract::ClassifyPointerCursor;
+             using EiemPointerInteract::IsWorldAabbOnScreen;
+             using EiemPointerInteract::Vec3;
+
+             // 1) Hardware OS cursor unlocked over game viewport
+             const auto cHw = ClassifyPointerCursor(true, 0, 1, true, true, true, false, false, 640, 420, 2, -1, 1920, 1080);
+             Require(!cHw.cursorLocked && cHw.cursorVisible && cHw.overViewport && !cHw.useCenterRay,
+                     "Hardware cursor classification mismatch");
+
+             // 2) Custom UGUI software cursor (Win32 CURSOR_SHOWING==0, Unity lockState==None) off-center or in UI
+             const auto cSwOff = ClassifyPointerCursor(false, 0, 0, true, true, true, false, false, 420, 310, 0, 0, 1920, 1080);
+             Require(!cSwOff.cursorLocked && cSwOff.cursorVisible && cSwOff.overViewport && !cSwOff.useCenterRay,
+                     "Unlocked off-center software cursor misclassified as crosshair");
+             const auto cSwUi = ClassifyPointerCursor(false, 0, 0, true, true, true, false, true, 960, 540, 0, 0, 1920, 1080);
+             Require(!cSwUi.cursorLocked && cSwUi.cursorVisible && cSwUi.overViewport && !cSwUi.useCenterRay,
+                     "UI preview software cursor misclassified as crosshair");
+
+             // 3) True Unity CursorLockMode.Locked (1) crosshair mode
+             const auto cLock = ClassifyPointerCursor(false, 1, 0, true, true, false, false, false, 960, 540, 0, 0, 1920, 1080);
+             Require(cLock.cursorLocked && !cLock.cursorVisible && cLock.crosshairActive && cLock.overViewport && cLock.useCenterRay,
+                     "CursorLockMode.Locked classification mismatch");
+             const auto cLockBlocked = ClassifyPointerCursor(false, 1, 0, true, true, false, true, false, 960, 540, 0, 0, 1920, 1080);
+             Require(cLockBlocked.cursorLocked && !cLockBlocked.crosshairActive && !cLockBlocked.overViewport,
+                     "Locked cursor must respect foreground EFF panel");
+
+             // 4) Unlocked hidden cursor hovering EFF overlay must not be over viewport
+             const auto cOverlay = ClassifyPointerCursor(false, 0, 0, true, true, false, false, true, 400, 300, 0, 0, 1920, 1080);
+             Require(!cOverlay.cursorLocked && !cOverlay.overViewport && !cOverlay.crosshairActive,
+                     "Overlay-occluded software cursor leaked into viewport");
+
+             // 5) Unlocked dead-center hidden cursor in open world (manual SetCursorPos fallback),
+             //    and stationary software-cursor latch preventing 9x9 center dead-zone flicker.
+             const auto cPin = ClassifyPointerCursor(false, 0, 0, true, true, true, false, false, 960, 540, 0, 0, 1920, 1080);
+             Require(!cPin.cursorLocked && !cPin.cursorVisible && cPin.crosshairActive && cPin.overViewport && !cPin.useCenterRay,
+                     "Center-pinned unlocked hidden cursor classification mismatch");
+             const auto cSwCenterHold = ClassifyPointerCursor(false, 0, 0, true, true, true, false, false, 960, 540, 0, 0, 1920, 1080, true);
+             Require(!cSwCenterHold.cursorLocked && cSwCenterHold.cursorVisible && !cSwCenterHold.crosshairActive && cSwCenterHold.overViewport,
+                     "Stationary software cursor paused at viewport center flickered to crosshair");
+             const auto cSwCenterLocked = ClassifyPointerCursor(false, 1, 0, true, true, false, false, false, 960, 540, 0, 0, 1920, 1080, true);
+             Require(cSwCenterLocked.cursorLocked && !cSwCenterLocked.cursorVisible && cSwCenterLocked.crosshairActive,
+                     "Locked cursor failed to override latched prevSoftwareCursor");
+
+             // 6) Exact near-plane-clipped 3D AABB vs 2D screen viewport tests
+             const Vec3 camPos{0.f, 1.5f, 0.f};
+             const int vpW = 1920, vpH = 1080;
+             const float fy = float(vpH) * 0.5f;  // 90 deg vertical FOV
+             const float fx = fy;
+             auto project = [&](const Vec3& p, Vec3& outSp) noexcept -> bool {
+               const float z = p[2] - camPos[2];
+               if (std::fabs(z) < 1e-5f) {
+                 outSp = {float(vpW) * 0.5f, float(vpH) * 0.5f, z};
+                 return true;
+               }
+               const float invZ = 1.f / z;
+               outSp = {
+                   float(vpW) * 0.5f + (p[0] - camPos[0]) * fx * invZ,
+                   float(vpH) * 0.5f + (p[1] - camPos[1]) * fy * invZ,
+                   z,
+               };
+               return true;
+             };
+             Require(IsWorldAabbOnScreen({-0.4f, 0.f, 2.6f}, {0.4f, 1.7f, 3.4f}, vpW, vpH, 180.f, &camPos, project),
+                     "Character directly in front of camera rejected");
+             Require(!IsWorldAabbOnScreen({-0.4f, 0.f, -3.4f}, {0.4f, 1.7f, -2.6f}, vpW, vpH, 180.f, &camPos, project),
+                     "Character behind camera (shadow-cascade false positive) accepted");
+             Require(!IsWorldAabbOnScreen({8.0f, 0.f, 2.0f}, {8.8f, 1.7f, 2.8f}, vpW, vpH, 180.f, &camPos, project),
+                     "Character off-screen right accepted");
+             Require(IsWorldAabbOnScreen({-6.0f, 0.f, 3.0f}, {-4.8f, 1.7f, 3.8f}, vpW, vpH, 180.f, &camPos, project),
+                     "Character partially clipping left screen edge rejected");
+             Require(IsWorldAabbOnScreen({-0.4f, 0.6f, -0.4f}, {0.4f, 2.2f, 0.4f}, vpW, vpH, 180.f, &camPos, project),
+                     "Camera inside close-up character AABB rejected");
+             Require(IsWorldAabbOnScreen({-0.5f, 0.2f, -0.2f}, {0.5f, 2.8f, 0.6f}, vpW, vpH, 180.f, nullptr, project),
+                     "Close-up character straddling near plane rejected");
+             Require(!IsWorldAabbOnScreen({-0.4f, 0.f, 200.f}, {0.4f, 1.7f, 201.f}, vpW, vpH, 180.f, &camPos, project),
+                     "Character beyond maxViewDist accepted");
+
+             // 7) Open-world zero-intercept & unmodified primary-mouse crosshair protection
+             {
+               EiemPointerInteract::InteractDef lmbDef{};
+               lmbDef.triggerVk = EiemPointerInteract::kVkLButton;
+               lmbDef.modifiers = 0u;
+               lmbDef.capture = EiemPointerInteract::CaptureMode::Drag;
+               Require(!lmbDef.AllowsOpenWorldCrosshairTrigger(),
+                       "Unmodified LMB must not trigger in locked open-world crosshair");
+               Require(!lmbDef.AllowsGameInputCapture(false, false) &&
+                       !lmbDef.AllowsGameInputCapture(false, true) &&
+                       lmbDef.AllowsGameInputCapture(true, false),
+                       "Game input capture must be restricted to UI Preview only");
+
+               EiemPointerInteract::InteractDef rmbDef = lmbDef;
+               rmbDef.triggerVk = EiemPointerInteract::kVkRButton;
+               Require(!rmbDef.AllowsOpenWorldCrosshairTrigger(),
+                       "Unmodified RMB must not trigger in locked open-world crosshair");
+
+               EiemPointerInteract::InteractDef ctrlLmbDef = lmbDef;
+               ctrlLmbDef.modifiers = EiemPointerInteract::kModCtrl;
+               Require(ctrlLmbDef.AllowsOpenWorldCrosshairTrigger() &&
+                       !ctrlLmbDef.AllowsGameInputCapture(false, false),
+                       "Ctrl+LMB should work in crosshair without swallowing open-world input");
+
+               EiemPointerInteract::InteractDef sideDef = lmbDef;
+               sideDef.triggerVk = EiemPointerInteract::kVkXButton1;
+               Require(sideDef.AllowsOpenWorldCrosshairTrigger() &&
+                       !sideDef.AllowsGameInputCapture(false, false),
+                       "MOUSE4 should work in crosshair without swallowing open-world input");
+
+               EiemPointerInteract::InteractDef noneCapDef = lmbDef;
+               noneCapDef.capture = EiemPointerInteract::CaptureMode::None;
+               Require(!noneCapDef.AllowsGameInputCapture(true, false),
+                       "capture=none must never capture even in UI Preview");
+             }
+           }
          }
        }
      }

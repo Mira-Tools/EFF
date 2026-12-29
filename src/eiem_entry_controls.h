@@ -26,6 +26,14 @@ struct FiredEvent {
   EiemPointerInteract::InteractEventKind kind = EiemPointerInteract::InteractEventKind::Press;
   EiemControlProgram::InteractEventPayload payload{};
 };
+struct ScreenViewportCamera {
+  void* camera = nullptr;
+  int width = 0;
+  int height = 0;
+  std::array<float, 3> camPos{0.f, 0.f, 0.f};
+  bool hasCamPos = false;
+  bool isUiCamera = false;
+};
 #define EIEM_RUNTIME_POINTER_TYPES_DEFINED 1
 #endif
 void Frame(bool focused, double elapsed, int frame, std::vector<FiredEvent>& outEvents) noexcept;
@@ -43,6 +51,12 @@ double ReadMouseField(EiemPointerInteract::MouseField field) noexcept;
 double ReadInteractField(const std::string& handleName, EiemPointerInteract::InteractField field) noexcept;
 double ReadToken(const std::string& token) noexcept;
 double LookupCallback(void* user, const std::string& token) noexcept;
+bool ResolveActiveScreenCamera(ScreenViewportCamera& out) noexcept;
+bool IsModelVisibleOnScreen(const ScreenViewportCamera& cam,
+                            void* rootGo,
+                            void* const* renderers,
+                            size_t rendererCount,
+                            void* fallbackRenderer) noexcept;
 }
 #endif
 namespace RuntimeStage {
@@ -339,10 +353,12 @@ inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
   }
   try{
     std::vector<double> inputs(rule.InputCount()+rule.parameters.size(),0.0);
-    size_t authoredSlot=SIZE_MAX,clothSlot=SIZE_MAX,slotCursor=0;
+    size_t stageSlot=SIZE_MAX,authoredSlot=SIZE_MAX,storySlot=SIZE_MAX,clothSlot=SIZE_MAX,slotCursor=0;
     for(size_t bit=0;bit<EiemControlProgram::GlobalBoneInputs.size();++bit){
       if(!(rule.reads&(1u<<bit)))continue;
-      if(bit==10)authoredSlot=slotCursor;
+      if(bit==8)stageSlot=slotCursor;
+      else if(bit==10)authoredSlot=slotCursor;
+      else if(bit==11)storySlot=slotCursor;
       else if(bit==12)clothSlot=slotCursor;
       ++slotCursor;
     }
@@ -350,13 +366,21 @@ inline bool GlobalBonePoseRuleRunsOutsideCustomAnim(
     for(size_t i=0;i<rule.parameters.size();++i){
       if(auto it=values.find(rule.parameters[i]);it!=values.end())inputs[paramOffset+i]=it->second;
     }
+    const int stMax=(stageSlot!=SIZE_MAX)?1:0;
     const int aMax=(authoredSlot!=SIZE_MAX)?1:0;
+    const int sMax=(storySlot!=SIZE_MAX)?1:0;
     const int cMax=(clothSlot!=SIZE_MAX)?1:0;
-    for(int a=0;a<=aMax;++a){
-      if(authoredSlot!=SIZE_MAX)inputs[authoredSlot]=double(a);
-      for(int c=0;c<=cMax;++c){
-        if(clothSlot!=SIZE_MAX)inputs[clothSlot]=double(c);
-        if(rule.condition->EvaluateSlots(inputs)!=0)return true;
+    for(int st=0;st<=stMax;++st){
+      if(stageSlot!=SIZE_MAX)inputs[stageSlot]=double(st);
+      for(int a=0;a<=aMax;++a){
+        if(authoredSlot!=SIZE_MAX)inputs[authoredSlot]=double(a);
+        for(int s=0;s<=sMax;++s){
+          if(storySlot!=SIZE_MAX)inputs[storySlot]=double(s);
+          for(int c=0;c<=cMax;++c){
+            if(clothSlot!=SIZE_MAX)inputs[clothSlot]=double(c);
+            if(rule.condition->EvaluateSlots(inputs)!=0)return true;
+          }
+        }
       }
     }
     return false;
@@ -3508,7 +3532,9 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
   const bool modKeys=!settings.MenuOnly();
   const auto reserved=[&](const EiemKeyChord& chord){return chord==toggleChord;};
   const auto rendered=[](const Package& package){
-    return package.parts.empty()||!shortcutModelRendered||shortcutModelRendered(package.id);
+    const bool hasMeshPart=std::any_of(package.parts.begin(),package.parts.end(),
+      [](const auto& row){return !row.second.mesh.empty();});
+    return !hasMeshPart||!shortcutModelRendered||shortcutModelRendered(package.id);
   };
   // Deduplicate real Win32 Down() calls per unique (vk, modifiers) within a frame;
   // custom test sample callbacks remain uncached so call-count tests stay exact.
@@ -3557,9 +3583,10 @@ void PollControls(bool focused,double elapsed,bool (*sample)(const EiemKeyChord&
     binding.held=physical;
     if(!pressed)continue;
     const bool enabled=keySwitchEnabled.at(p.id);
-    Log("[CONTROL-ANIMATION-KEY] mod=%s vk=%u focused=%d enabled=%d editing=%d story=%d cg=%d",
-      p.id.c_str(),binding.chord.vk,int(focused),int(enabled),int(editingText),int(storyOwnsAnimation),int(cgBlocked));
-    if(!focused||!modKeys||editingText||cgBlocked||!enabled)continue;
+    const bool isRendered=rendered(p);
+    Log("[CONTROL-ANIMATION-KEY] mod=%s vk=%u focused=%d enabled=%d rendered=%d editing=%d story=%d cg=%d",
+      p.id.c_str(),binding.chord.vk,int(focused),int(enabled),int(isRendered),int(editingText),int(storyOwnsAnimation),int(cgBlocked));
+    if(!focused||!modKeys||editingText||cgBlocked||!enabled||!isRendered)continue;
     const auto& player=animations.at(p.id);
     if(binding.groups.size()==1){
       const auto& id=binding.groups.front();

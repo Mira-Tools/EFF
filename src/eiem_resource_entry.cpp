@@ -700,11 +700,18 @@ void ApplyEntryHookBatch(){
   Log("[ENTRY-HOOK-BATCH] queued=%zu enabled=1 lookupMs=%.3f patchMs=%.3f applyMs=%.3f names=%s",queuedEntryHooks,
     entryHookLookupMs,entryHookPatchMs,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count(),names.c_str());
 }
+std::vector<std::filesystem::path> DiscoverModRoots(bool allowModJunctions) {
+  auto onSkip=[](const std::filesystem::path& entry,const char* reason){
+    Log("[MOD-JUNCTION-SKIP] entry=%s reason=%s",entry.filename().u8string().c_str(),reason?reason:"rejected");
+  };
+  return EiemComposedPackage::Roots(effDirectory/"Mods",true,allowModJunctions,
+      allowModJunctions?std::function<void(const std::filesystem::path&,const char*)>(onSkip):nullptr);
+}
 std::vector<std::filesystem::path> DiscoverModRoots() {
-  return EiemComposedPackage::Roots(effDirectory/"Mods",true);
+  return DiscoverModRoots(settings.Get().allowModJunctions);
 }
 bool InstalledAuthorsMatch(const std::vector<Package>& graph) {
- return EiemComposedPackage::Matches(effDirectory/"Mods",graph);
+ return EiemComposedPackage::Matches(effDirectory/"Mods",graph,settings.Get().allowModJunctions);
 }
 void LoadInitialPackages() {
   auto config=EiemEntrySettings::Read(gameDirectory,effDirectory);
@@ -1298,6 +1305,7 @@ uint64_t SceneTransitionRevision() noexcept;
 #if !defined(EIEM_SPLIT_TU_BUILD)
 namespace RuntimePerf {
 bool IsSampling() noexcept;
+bool IsAbTestRunning() noexcept;
 void ResetIfActive() noexcept;
 void BeginFrame(int frame, int64_t nowQpc, int64_t freq) noexcept;
 void AddBucketTicks(EiemPerf::Bucket bucket, int64_t ticks) noexcept;
@@ -1307,6 +1315,7 @@ void RecordDemandLoad(uint64_t bundleHash, const std::string& modsSummary, doubl
                       double headerReadMs = 0.0, double materialBuildMs = 0.0,
                       double texturePrepMs = 0.0) noexcept;
 void HandleCommand(EiemControlPanel::Action action) noexcept;
+void PollSystemMemoryOffMainThread(bool force = false) noexcept;
 }
 #endif
 #ifndef EIEM_ENTRY_RELEASE_KIND_DEFINED
@@ -2025,13 +2034,14 @@ DWORD StartImpl() {
     // A Mod's own panel key is one of its keys; menu_only leaves only the Ins panel.
     customGuiKeys.Poll(RuntimeControls::panel,gui,shortcut,
       allowHotkeys && !config.menuOnly && !RuntimeControls::panel.editingText,RuntimeControls::ShortcutDown,config.toggleMods);
+    const bool abRunning=RuntimePerf::IsAbTestRunning();
     if(toggleModsKey.Press(config.toggleMods,RuntimeControls::ShortcutDown(config.toggleMods),
-        allowHotkeys && !RuntimeControls::panel.editingText)) {
+        allowHotkeys && !RuntimeControls::panel.editingText && !abRunning)) {
       ++toggleModsRequests;
       SetEvent(queueEvent);
       Log("[ENTRY-MOD-VISIBILITY] transaction=queued");
     }
-    if (reloadKey.Press(shortcut,physical,allowHotkeys)) {
+    if (reloadKey.Press(shortcut,physical,allowHotkeys && !abRunning)) {
       reloadClock.store(NativeBundle::Clock());
       reload.store(true);
       SetEvent(queueEvent);
@@ -2059,6 +2069,7 @@ DWORD StartImpl() {
       Observe([&]{LoadingObservation::Counters();});
     }
 #endif
+    RuntimePerf::PollSystemMemoryOffMainThread();
     RuntimeControls::preferences.Flush(Log);
     EiemLoadPerformance::Flush();
     if (runtimeLogging.load(std::memory_order_relaxed)) WriteLogBatch();
